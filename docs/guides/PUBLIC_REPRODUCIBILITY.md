@@ -1,32 +1,36 @@
 # Public Reproducibility Guide
 
-This guide is for turning the repository into a public, rerunnable research repo. The repository is based on the open-source StreamDFP project and adds an LLM-enhanced extension layer on top of the original pipeline.
-
-## Reproducibility Scope
-
-This repository supports two practical reproduction targets:
+This guide covers two paths through the research extension of [shujiehan/StreamDFP](https://github.com/shujiehan/StreamDFP). Run each section from the repository root with Bash on Linux unless otherwise indicated.
 
 1. The upstream StreamDFP preprocessing + Java simulation pipeline for HDD/SSD baselines.
 2. The `framework_v1` extension workflow for LLM-based summary generation, root-cause extraction, and Phase3 policy evaluation.
 
 The repo does not ship raw datasets or downloaded model weights. Reproduction means rebuilding generated artifacts from public data plus local model checkpoints.
 
+## Inspect the checkout
+
+With Python 3.12, run `python ui/server.py --check` to list workflows and verify their working directories. This check does not train a model or require SMART data.
+
+> [!WARNING]
+> Use a fresh working copy. Some workflows replace previous output directories. Some historical launchers can shut down the host at the end of a job. Check the local configuration and use `AUTO_SHUTDOWN=0` for launchers that support it.
+
 ## 1. Environment
 
-### Option A: conda
+### Option A · Conda with local LLM support
 
 ```bash
 conda env create -f environment-public.yml
 conda activate streamdfp-public
 ```
 
-### Option B: pip
+### Option B · pip with a separate JDK and Maven installation
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements-public.txt
+# Only for local LLM extraction
 python -m pip install -r requirements-llm-public.txt
 ```
 
@@ -62,6 +66,8 @@ The public reproducibility path assumes Backblaze-style daily SMART CSV files ar
 - `llm/event_mappings/models_7_20140901_20141109/`
 - `llm/event_mappings/batch7_20140901_20141109/`
 
+For the classic HI7 baseline, use the default location above and skip to section 6. Include records for `Hitachi HDS722020ALA330`. The `hi7` loader accepts a separate `DATA_PATH` override with a trailing slash.
+
 ## 4. Download a Qwen Model
 
 Recommended local base model: `Qwen3-4B-Instruct-2507`.
@@ -83,10 +89,10 @@ You can then point `MODEL_PATH` to that local directory.
 Copy the example config and edit the absolute paths:
 
 ```bash
-cp configs/public_repro.env.example configs/public_repro.env
+cp -n configs/public_repro.env.example configs/public_repro.env
 ```
 
-Then load it:
+Review the copied shell file before sourcing it. Set the absolute paths and a fresh run tag, then load it in the current shell.
 
 ```bash
 source configs/public_repro.env
@@ -105,28 +111,15 @@ Main public workflow scripts now infer `ROOT` from their own location by default
 
 ## 6. Reproduce the Classic Pipeline
 
-### Preprocess
+The HI7 example runs preprocessing, Adaptive Random Forest simulation and metric parsing. To inspect the loader options first, run `(cd pyloader && python run.py -h)`.
 
 ```bash
-cd pyloader
-python run.py -h
-```
-
-Or use the existing example launchers:
-
-```bash
-bash run_hi7_loader.sh
-```
-
-### Train + Simulate
-
-```bash
-cd ..
-bash run_hi7.sh
+bash workflows/classic/hi7-preprocess.sh
+bash workflows/classic/hi7-train.sh
 python parse.py hi7_example/example.txt
 ```
 
-The same pattern applies to `run_hi7_reg.sh`, `run_hi640_transfer.sh`, and `run_mc1_mlp.sh`.
+Inspect `hi7_example/example.csv`. This example uses its own simulation settings. The paired Phase 3 grids expect separate model-specific baselines. See [classic workflows](../../workflows/classic/) for regression, transfer and SSD entry points.
 
 ## 7. Reproduce the LLM-Enhanced Pipeline
 
@@ -134,12 +127,15 @@ The same pattern applies to `run_hi7_reg.sh`, `run_hi640_transfer.sh`, and `run_
 
 ```bash
 source configs/public_repro.env
-PHASE=0 bash scripts/run_cross_model_llm_framework_v1.sh
 PHASE=1 bash scripts/run_cross_model_llm_framework_v1.sh
 PHASE=2 bash scripts/run_cross_model_llm_framework_v1.sh
 ```
 
-This script uses:
+Phase 1 checks up to 32 windows each for `ST3000DM001` and `HGST HMS5C4040BLE640`. Phase 2 prepares its own inputs by default and uses the configured LLM checkpoint. Inspect [the core grid](../../scripts/run_framework_v1_phase3_grid.sh) for the separate Phase 3 execution and its required baseline CSV paths.
+
+The historical Phase 0 expects `docs/llm_robust_eval_report_v2.csv`, which is absent from the public tree. Skip that phase and the default `PHASE=all` on a fresh checkout. The [retained baseline snapshot](../tables/framework_v1_baseline_lock.csv) is available for inspection.
+
+The main settings are
 
 - `ROOT`
 - `MODEL_PATH`
@@ -151,14 +147,17 @@ This script uses:
 
 ### Path B: 12-model `pilot20k` Phase2 + Phase3
 
-Phase2:
+This batch assumes existing window JSONL files, reference JSON files and event mappings for the 12 HDD models. Phase 3 also needs a matching baseline CSV for every model. Path A alone prepares only a subset. For a new model without these artifacts, see Path C.
+
+Run Phase 2 with automatic shutdown disabled.
 
 ```bash
 source configs/public_repro.env
-AUTO_SHUTDOWN=0 RUN_TAG="$RUN_TAG" bash scripts/run_phase2_pilot20k_all12_qwen35_then_shutdown.sh
+export AUTO_SHUTDOWN=0
+bash workflows/llm/pilot20k-phase2-all12.sh
 ```
 
-Phase3:
+After verifying the caches, start Phase 3 with matching run tags.
 
 ```bash
 source configs/public_repro.env
@@ -193,12 +192,10 @@ Recommended order:
 4. Compare the best LLM result against the no-LLM baseline with the same acceptance guards used by the retained registry.
 5. Only after passing the guard, review the generated policy suggestion and promote it into the retained policy registry if desired.
 
-In other words, the public workflow treats `pilot20k` as the admission-test branch for a new disk model, not as an optional afterthought.
-
-There is now a dedicated wrapper for this path:
+Replace the example value below with the exact model name in your CSV. The workflow recreates model-specific train and test directories and defaults to a Java heap limit of `40g`. Review `JAVA_XMX` and the output paths first.
 
 ```bash
-DISK_MODEL="Seagate ST4000DX000" \
+DISK_MODEL="ST4000DX000" \
 bash workflows/llm/new-model-onboarding-calibration.sh
 ```
 
@@ -216,7 +213,7 @@ Schema validation example:
 
 ```bash
 python llm/scripts/validate_summary_schema.py \
-  --window_text_path llm/framework_v1/window_text_hi7_schema32.jsonl \
+  --window_text_path llm/framework_v1/window_text_st3000dm001_schema32.jsonl \
   --max_rows 32
 ```
 
@@ -231,4 +228,4 @@ python llm/scripts/validate_summary_schema.py \
 
 - The Java side depends on Maven and JDK 8.
 - The LLM side depends on GPU availability and `vllm` compatibility.
-- Some scripts default to absolute local paths, but all public-facing paths in the main workflow can be overridden through environment variables.
+- Some historical scripts assume local paths or generated inputs from earlier runs. Check the wrapper and the underlying script for the selected model.
